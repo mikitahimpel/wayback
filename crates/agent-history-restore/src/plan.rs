@@ -1,5 +1,6 @@
 //! The native command that resumes a recorded session, built only from a
 //! validated session ID.
+pub use agent_history_core::live::is_uuid;
 use agent_history_core::{Agent, CoreError, Result, Session};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -50,17 +51,6 @@ fn resume_name(uuid: &str) -> String {
         "ah-{}",
         std::str::from_utf8(&encoded).expect("base-36 digits are ASCII")
     )
-}
-
-/// A hyphenated UUID, the only native session ID form this resumes.
-pub fn is_uuid(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    bytes.len() == 36
-        && [8, 13, 18, 23].into_iter().all(|i| bytes[i] == b'-')
-        && bytes
-            .iter()
-            .enumerate()
-            .all(|(i, b)| [8, 13, 18, 23].contains(&i) || b.is_ascii_hexdigit())
 }
 
 #[cfg(test)]

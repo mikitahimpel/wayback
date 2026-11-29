@@ -7,6 +7,7 @@ pub mod contracts;
 pub mod domain;
 pub mod git;
 pub mod index;
+pub mod live;
 pub mod preview;
 pub mod query;
 pub mod storage;

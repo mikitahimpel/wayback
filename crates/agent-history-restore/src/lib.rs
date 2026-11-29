@@ -3,7 +3,7 @@
 //! Each host integration (Herdr, Rex) decides where the command runs.
 use agent_history_core::{Agent, Session};
 
-pub mod live;
+pub use agent_history_core::live;
 pub mod plan;
 pub mod restore;
 

@@ -420,7 +420,8 @@ mod tests {
         assert_eq!(s.results[0].session_id, sessions[0].id);
         let state = s.availability.state(&sessions[0].id).unwrap();
         assert_eq!(i.availability_label(state), "running");
-        // Nothing running, or Herdr unreachable: nothing is prioritized.
+        // Nothing running here, whether Herdr answers or not: nothing is
+        // prioritized.
         i.host_mut().agents.clear();
         assert!(i.prioritize(&sessions).is_empty());
         let mut unreachable = HerdrIntegration::new(Host {

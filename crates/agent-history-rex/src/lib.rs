@@ -187,9 +187,10 @@ where
     Ok(Resumed::Started)
 }
 
-/// Priority groups, most urgent first: an agent waiting on the user, one
-/// that failed, one with a finished turn nobody has read, one at work, and
-/// one waiting for a prompt.
+/// Priority groups, the state each running agent's marker names: an agent
+/// waiting on the user, one that failed, one with a finished turn nobody has
+/// read, one at work, and one waiting for a prompt. They order nothing: the
+/// browser lists active conversations by relevance and recency alone.
 pub const BLOCKED: u32 = 0;
 pub const ERROR: u32 = 1;
 pub const DONE: u32 = 2;
@@ -225,8 +226,9 @@ pub fn live_sessions(
 }
 
 /// [`live_sessions`] as the browser asks for it, with Rex's agent list and
-/// the process scan gathered concurrently. A Rex that cannot answer
-/// prioritizes nothing; it does not make the browser fail.
+/// the process scan gathered concurrently. A Rex that cannot answer still
+/// leaves what the scan found, marked [`RUNNING`]: knowing which conversations
+/// are active needs no Rex, only which state each is in does.
 pub fn live_priorities(host: &mut dyn RexHost, sessions: &[Session]) -> Priorities {
     live_priorities_with(host, sessions, live::running_sessions)
 }
@@ -240,9 +242,7 @@ where
         let agents = host.agents();
         (scan.join().unwrap_or_default(), agents)
     });
-    let Ok(agents) = agents else {
-        return Priorities::default();
-    };
+    let agents = agents.unwrap_or_default();
     live_sessions(sessions, &agents, &running)
         .into_iter()
         .collect()
@@ -594,15 +594,16 @@ mod tests {
         assert_eq!(p.group(&codex.id), Some(RUNNING));
         assert_eq!(p.group(&closed.id), None);
 
+        // Without Rex, what runs here is still active, in the group that
+        // names no state.
         let mut silent = Host {
             unreachable: true,
             ..Host::default()
         };
-        assert!(
-            live_priorities_with(&mut silent, &sessions, || [codex.id.clone()]
-                .into_iter()
-                .collect())
-            .is_empty()
-        );
+        let p = live_priorities_with(&mut silent, &sessions, || {
+            [codex.id.clone()].into_iter().collect()
+        });
+        assert_eq!(p.len(), 1);
+        assert_eq!(p.group(&codex.id), Some(RUNNING));
     }
 }

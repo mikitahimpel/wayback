@@ -3,9 +3,9 @@
 //! Asking a host which sessions it is running can cost far more than opening
 //! the index: Herdr's answer takes one command per workspace and a scan of
 //! the process table, and on a busy machine that is hundreds of milliseconds.
-//! Nothing on screen depends on it — the markers it feeds appear beside
-//! results, and there are none until something is typed — so the browser asks
-//! for it here and goes on without it.
+//! The first screen does not wait for it: the conversations are listed by
+//! last activity at once, and the answer then lifts the active ones to the
+//! top and marks them, so the browser asks for it here and goes on without it.
 use agent_history_core::{Priorities, Session};
 use std::{
     sync::{

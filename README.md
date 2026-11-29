@@ -157,7 +157,7 @@ Without the plugin, running `agent-history-herdr` in any Herdr pane opens the sa
 
 `agent-history-rex` is the same browser for the Rex terminal app: Enter resumes the selected Claude Code or Codex session in Rex, and the recovery choices for a missing directory are the ones described for Herdr above. Install it with `./install --with-rex` from an archive that contains it, such as one [built from source](#build-from-source); releases up to 0.1.0-rc.3, and the install command above, do not include it yet. Installing does not need Rex.
 
-It runs only inside a Rex terminal, where Rex sets `REX_SESSION`; anywhere else it exits and points to `agent-history browse`. Every Rex operation goes through the `rex-agent` command from agent-box, so `rex-agent` must be on `PATH`, or `REX_AGENT_BIN` must name it. A Rex config can open it in a floating layer with an action and a key; this one binds it to **Shift-Cmd-H**:
+It runs only inside a Rex terminal, where Rex sets `REX_SESSION`; anywhere else it exits and points to `agent-history browse`. Every Rex operation goes through Rex's own `rex` command: the one `REX_BIN` names, else `rex` on `PATH`, else the one inside the Rex app. A Rex config can open it in a floating layer with an action and a key; this one binds it to **Shift-Cmd-H**:
 
 ```lua
 rex.action{
@@ -175,7 +175,7 @@ rex.bind("shift+cmd+h", "agent_history")
 (`overlay` is that config's helper that opens a command in a floating layer.)
 
 - **Results.** Sessions with a running agent come first, most urgent first, marked with the state Rex reports for Claude Code: `blocked` (waiting for your permission or answer), `error`, `done` (a finished turn you have not looked at), `working`, `idle`. A session found running only on this machine's process list, such as any Codex agent, is marked `running`.
-- **Enter.** A session already running in a Rex pane is focused. Otherwise, when exactly one Rex session has terminals working in the session's directory, the agent opens as a new tab there; with none or several, it opens in a new Rex session named after the directory. The browser then closes.
+- **Enter.** A session already running in a Rex pane is focused. Otherwise it opens as a new tab of its project's Rex session, assuming one Rex session per project: the session with a terminal working in the conversation's repository (its main checkout or any worktree), or, outside a repository, in its directory; among several, the one named after the repository. With none working there, a session named after the repository's directory is used, and only when there is no such session is one created with that name. The browser then closes.
 - **Switching the app.** Focusing or opening a session elsewhere only brings the app along when **Remote Control** is on in Rex's settings. With it off, the pane is still focused, and the browser stays open to say so.
 - **Keys.** **Esc** steps back from the preview and the results, and from the search box closes the browser; **Ctrl-C** closes it from anywhere.
 

@@ -38,7 +38,7 @@ impl<H> RexIntegration<H> {
     }
 
     /// Lets the browser ask Rex which sessions are running on a worker
-    /// thread. `rex-agent list` asks Rex about every block, which takes long
+    /// thread. Listing agents asks Rex about every terminal block, which takes long
     /// enough that the browser should not wait for it to open.
     pub fn with_background_host(
         mut self,
@@ -278,7 +278,7 @@ impl<H: RexHost> Integration for RexIntegration<H> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AgentState, Opened, RexAgent, RexSession};
+    use crate::{AgentState, OpenIn, Opened, Project, RexAgent, RexSession};
     use agent_history_core::{
         adapters::ClaudeAdapter, git_command, index::index_all, test_support::TempDir, AgentAdapter,
     };
@@ -301,24 +301,24 @@ mod tests {
             self.effects.push("list".into());
             Ok(self.agents.clone())
         }
-        fn focus(&mut self, block_id: &str) -> Result<()> {
-            self.effects.push(format!("focus {block_id}"));
+        fn focus(&mut self, agent: &RexAgent) -> Result<()> {
+            self.effects.push(format!("focus {}", agent.block_id));
             Ok(())
         }
-        fn session_for(&mut self, _: &Path) -> Result<Option<RexSession>> {
+        fn session_for(&mut self, _: &Project) -> Result<Option<RexSession>> {
             self.effects.push("session-for".into());
             Ok(self.working_here.clone())
         }
         fn open(
             &mut self,
-            session: Option<&RexSession>,
+            into: OpenIn<'_>,
             cwd: &Path,
             _: &str,
             argv: &[String],
         ) -> Result<Opened> {
-            self.effects.push(match session {
-                Some(session) => format!("open in {}", session.session_id),
-                None => "open".into(),
+            self.effects.push(match into {
+                OpenIn::Session(session) => format!("open in {}", session.session_id),
+                OpenIn::NewSession(_) => "open".into(),
             });
             self.opened.push((cwd.into(), argv.to_vec()));
             Ok(Opened {

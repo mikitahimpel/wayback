@@ -1,7 +1,4 @@
-use agent_history_rex::{
-    cli::{ProcessRunner, RexAgentCli},
-    integration::RexIntegration,
-};
+use agent_history_rex::{cli::RexCli, integration::RexIntegration};
 use agent_history_tui::{report, run};
 use std::io;
 use std::process::ExitCode;
@@ -12,7 +9,7 @@ fn main() -> ExitCode {
 
 fn start() -> io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let integration = || RexIntegration::new(RexAgentCli::new(ProcessRunner::from_env()));
+    let integration = || RexIntegration::new(RexCli::from_env());
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         return run(args, &mut integration());
     }
@@ -24,7 +21,6 @@ fn start() -> io::Result<()> {
     }
     run(
         args,
-        &mut integration()
-            .with_background_host(|| Box::new(RexAgentCli::new(ProcessRunner::from_env()))),
+        &mut integration().with_background_host(|| Box::new(RexCli::from_env())),
     )
 }

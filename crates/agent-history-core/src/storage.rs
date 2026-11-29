@@ -2,7 +2,7 @@
 use crate::{
     Agent, CommittedFile, CoreError, FileFingerprint, GitOrigin, GitProvenance, IndexBatch,
     IndexedFile, Priorities, Result, SearchOutcome, SearchResult, Session, SessionId,
-    SessionRecord, Store, Widening,
+    SessionRecord, Store,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
@@ -386,6 +386,9 @@ impl SqliteStore {
     /// never displaced by a prioritized near match, and a prioritized match is
     /// never exact while the rest are approximate. `limit` bounds the whole
     /// list. Without priorities this is one query, as it always was.
+    ///
+    /// An empty query lists conversations instead, one row each: see
+    /// [`Self::recent_conversations`].
     pub fn search_prioritized(
         &self,
         query: &str,
@@ -393,35 +396,146 @@ impl SqliteStore {
         kind: Option<crate::EventKind>,
         priorities: &Priorities,
     ) -> Result<SearchOutcome> {
-        let results = self.search_with_role(query, limit, kind)?;
-        if !results.is_empty() || query.trim().is_empty() || limit == 0 {
-            let exact = || crate::query::fts_match_expression(query);
-            return self.lift(results, exact, limit, kind, priorities, Vec::new());
+        self.search_prioritized_at(query, limit, kind, priorities, now_nanos())
+    }
+
+    /// [`Self::search_prioritized`] as of `now`, in nanoseconds since the
+    /// epoch: the moment ages are measured from.
+    pub fn search_prioritized_at(
+        &self,
+        query: &str,
+        limit: usize,
+        kind: Option<crate::EventKind>,
+        priorities: &Priorities,
+        now: i64,
+    ) -> Result<SearchOutcome> {
+        if limit == 0 {
+            return Ok(SearchOutcome::default());
+        }
+        if query.trim().is_empty() {
+            return self.recent_conversations(limit, kind, priorities);
+        }
+        let exact = crate::query::fts_match_expression(query);
+        let results = self.search_expression(&exact, limit, kind, now)?;
+        if !results.is_empty() {
+            let outcome = SearchOutcome {
+                results,
+                ..SearchOutcome::default()
+            };
+            return self.lift(outcome, &exact, limit, kind, priorities, now);
         }
         let Some((expression, widened)) =
             crate::query::lenient_match_expression(query, |word| self.near_words(word))?
         else {
             return Ok(SearchOutcome::default());
         };
-        let results = self.search_expression(&expression, limit, kind)?;
+        let results = self.search_expression(&expression, limit, kind, now)?;
         if results.is_empty() {
             return Ok(SearchOutcome::default());
         }
-        self.lift(results, || expression, limit, kind, priorities, widened)
+        let outcome = SearchOutcome {
+            results,
+            widened,
+            prioritized: 0,
+        };
+        self.lift(outcome, &expression, limit, kind, priorities, now)
     }
 
-    /// Places the best match of each prioritized session before `results`,
-    /// which drop those rows and are cut so the whole list fits `limit`.
-    /// `expression` is built only when there is something to lift.
-    fn lift(
+    /// One row per conversation, for a reader who has typed nothing yet:
+    /// prioritized (active) conversations first, then all the others, each
+    /// group by its last activity, newest first. A conversation's row is its
+    /// latest chunk of the requested role, cut to [`RECENT_SNIPPET_CHARS`].
+    ///
+    /// Undated conversations come last in their group: there is no telling
+    /// when they happened. The first query reads only the covering index, so
+    /// chunk text is read for the rows shown alone.
+    pub fn recent_conversations(
         &self,
-        mut results: Vec<SearchResult>,
-        expression: impl FnOnce() -> String,
         limit: usize,
         kind: Option<crate::EventKind>,
         priorities: &Priorities,
-        widened: Vec<Widening>,
     ) -> Result<SearchOutcome> {
+        struct Latest {
+            id: i64,
+            active: bool,
+            timestamp: Option<i64>,
+            agent: i64,
+            native_id: String,
+        }
+        let mut st = self.conn.prepare_cached(RECENT_SQL)?;
+        let role = role_param(kind);
+        let mut latest = Vec::new();
+        let mut rows = st.query(params![role, role])?;
+        while let Some(r) = rows.next()? {
+            let agent: i64 = r.get(2)?;
+            let native_id: String = r.get(3)?;
+            let id = SessionId::new(agent_from(agent)?, native_id.clone());
+            latest.push(Latest {
+                id: r.get(0)?,
+                active: priorities.group(&id).is_some(),
+                timestamp: r.get(1)?,
+                agent,
+                native_id,
+            });
+        }
+        latest.sort_by(|a, b| {
+            b.active
+                .cmp(&a.active)
+                .then(b.timestamp.cmp(&a.timestamp))
+                .then(a.agent.cmp(&b.agent))
+                .then_with(|| a.native_id.cmp(&b.native_id))
+        });
+        latest.truncate(limit.min(MAX_LIMIT));
+        let prioritized = latest.iter().filter(|l| l.active).count();
+        let ids: Vec<i64> = latest.iter().map(|l| l.id).collect();
+        let results = self.rows_by_id(&ids)?;
+        Ok(SearchOutcome {
+            results,
+            widened: Vec::new(),
+            prioritized,
+        })
+    }
+
+    /// The chunks `ids` names, in that order, each cut to
+    /// [`RECENT_SNIPPET_CHARS`] for its snippet.
+    fn rows_by_id(&self, ids: &[i64]) -> Result<Vec<SearchResult>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT c.agent,c.native_id,s.repository,s.branch,s.cwd,c.timestamp,c.kind,\
+             c.source_path,c.source_file_id,c.source_generation,c.source_start,c.source_end,\
+             substr(c.text,1,{RECENT_SNIPPET_CHARS}),s.repository_url,s.git_origin,c.rowid \
+             FROM search_chunks c JOIN sessions s ON s.agent=c.agent AND s.native_id=c.native_id \
+             WHERE c.rowid IN ({})",
+            vec!["?"; ids.len()].join(",")
+        );
+        let mut st = self.conn.prepare(&sql)?;
+        let mut rows = st
+            .query_map(rusqlite::params_from_iter(ids), result_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let order: HashMap<i64, usize> = ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+        rows.sort_by_key(|(id, _)| order.get(id).copied().unwrap_or(usize::MAX));
+        Ok(rows.into_iter().map(|(_, r)| r).collect())
+    }
+
+    /// Places the best match of each prioritized session before the
+    /// outcome's results, which drop those rows and are cut so the whole list
+    /// fits `limit`.
+    fn lift(
+        &self,
+        outcome: SearchOutcome,
+        expression: &str,
+        limit: usize,
+        kind: Option<crate::EventKind>,
+        priorities: &Priorities,
+        now: i64,
+    ) -> Result<SearchOutcome> {
+        let SearchOutcome {
+            mut results,
+            widened,
+            ..
+        } = outcome;
         if priorities.is_empty() || results.is_empty() {
             return Ok(SearchOutcome {
                 results,
@@ -429,7 +543,7 @@ impl SqliteStore {
                 prioritized: 0,
             });
         }
-        let mut lifted = self.best_prioritized(&expression(), limit, kind, priorities)?;
+        let mut lifted = self.best_prioritized(expression, limit, kind, priorities, now)?;
         let prioritized = lifted.len();
         results.retain(|r| !lifted.iter().any(|l| l.source == r.source));
         results.truncate(limit.min(MAX_LIMIT).saturating_sub(prioritized));
@@ -442,8 +556,10 @@ impl SqliteStore {
     }
 
     /// The best-ranked matching chunk of each prioritized session, ordered by
-    /// group, then rank. Ties within a session go to the earliest chunk, and
-    /// ties between sessions to the session order of the ordinary search.
+    /// rank. Ties within a session go to the earliest chunk, and ties between
+    /// sessions to the session order of the ordinary search. Groups say only
+    /// that a session is prioritized: an active conversation is wanted for
+    /// what it says and how recently, not for which state its agent is in.
     ///
     /// The first query reads only chunk IDs and scores, so snippets are made
     /// for the chosen rows alone. Each session's best row is picked here
@@ -458,28 +574,27 @@ impl SqliteStore {
         limit: usize,
         kind: Option<crate::EventKind>,
         priorities: &Priorities,
+        now: i64,
     ) -> Result<Vec<SearchResult>> {
         let sessions: Vec<_> = priorities.ordered().into_iter().take(MAX_LIMIT).collect();
-        let values = vec!["(?,?,?)"; sessions.len()].join(",");
+        let values = vec!["(?,?)"; sessions.len()].join(",");
         let sql = prioritized_sql(&values);
-        let mut params: Vec<rusqlite::types::Value> = Vec::with_capacity(sessions.len() * 3 + 3);
-        for (id, group) in &sessions {
+        let mut params: Vec<rusqlite::types::Value> = Vec::with_capacity(sessions.len() * 2 + 4);
+        for (id, _) in &sessions {
             params.push(agent_i(id.agent).into());
             params.push(id.native_id.clone().into());
-            params.push(i64::from(*group).into());
         }
         let role = role_param(kind);
         // The score's parameter comes first: it is in the select list, ahead
         // of the match and the role in the statement.
         params.extend([
-            now_nanos().into(),
+            now.into(),
             expression.to_string().into(),
             role.clone(),
             role,
         ]);
         struct Candidate {
             id: i64,
-            group: i64,
             score: f64,
             agent: i64,
             native_id: String,
@@ -492,11 +607,10 @@ impl SqliteStore {
         while let Some(r) = rows.next()? {
             let c = Candidate {
                 id: r.get(0)?,
-                group: r.get(1)?,
-                score: r.get(2)?,
-                agent: r.get(3)?,
-                native_id: r.get(4)?,
-                ordinal: r.get(5)?,
+                score: r.get(1)?,
+                agent: r.get(2)?,
+                native_id: r.get(3)?,
+                ordinal: r.get(4)?,
             };
             match best.entry((c.agent, c.native_id.clone())) {
                 std::collections::hash_map::Entry::Occupied(mut e) => {
@@ -511,29 +625,14 @@ impl SqliteStore {
         }
         let mut chosen: Vec<Candidate> = best.into_values().collect();
         chosen.sort_by(|a, b| {
-            a.group
-                .cmp(&b.group)
-                .then(a.score.total_cmp(&b.score))
+            a.score
+                .total_cmp(&b.score)
                 .then(a.agent.cmp(&b.agent))
                 .then_with(|| a.native_id.cmp(&b.native_id))
         });
         chosen.truncate(limit.min(MAX_LIMIT));
         let ids: Vec<i64> = chosen.iter().map(|c| c.id).collect();
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut rows = self.search_rows(
-            &format!(
-                "AND c.rowid IN ({}) ORDER BY c.rowid",
-                vec!["?"; ids.len()].join(",")
-            ),
-            expression,
-            kind,
-            ids.iter().map(|&id| id.into()).collect(),
-        )?;
-        let order: HashMap<i64, usize> = ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
-        rows.sort_by_key(|(id, _)| order.get(id).copied().unwrap_or(usize::MAX));
-        Ok(rows.into_iter().map(|(_, r)| r).collect())
+        self.matched_rows(expression, kind, &ids)
     }
 
     /// `None` when `word` is itself indexed; otherwise the indexed words near it.
@@ -582,14 +681,38 @@ impl SqliteStore {
         expression: &str,
         limit: usize,
         role: Option<crate::EventKind>,
+        now: i64,
     ) -> Result<Vec<SearchResult>> {
         let limit = limit.min(MAX_LIMIT);
-        let rows = self.search_rows(
-            &ranked_tail(),
+        let mut st = self.conn.prepare_cached(&ranked_ids_sql())?;
+        let role_value = role_param(role);
+        let ids = st
+            .query_map(
+                params![expression, role_value, role_value, now, limit as i64],
+                |r| r.get::<_, i64>(0),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        self.matched_rows(expression, role, &ids)
+    }
+
+    /// The matching chunks `ids` names, with snippets, in the order of `ids`.
+    fn matched_rows(
+        &self,
+        expression: &str,
+        role: Option<crate::EventKind>,
+        ids: &[i64],
+    ) -> Result<Vec<SearchResult>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut rows = self.search_rows(
+            &format!("AND c.rowid IN ({})", vec!["?"; ids.len()].join(",")),
             expression,
             role,
-            vec![now_nanos().into(), (limit as i64).into()],
+            ids.iter().map(|&id| id.into()).collect(),
         )?;
+        let order: HashMap<i64, usize> = ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+        rows.sort_by_key(|(id, _)| order.get(id).copied().unwrap_or(usize::MAX));
         Ok(rows.into_iter().map(|(_, r)| r).collect())
     }
 
@@ -609,33 +732,37 @@ impl SqliteStore {
             vec![expression.to_string().into(), role.clone(), role];
         params.extend(extra);
         let rows = st
-            .query_map(rusqlite::params_from_iter(params), |r| {
-                Ok((
-                    r.get::<_, i64>(15)?,
-                    SearchResult {
-                        session_id: SessionId::new(agent_from(r.get(0)?)?, r.get::<_, String>(1)?),
-                        agent: agent_from(r.get(0)?)?,
-                        repository: r.get(2)?,
-                        repository_url: r.get(13)?,
-                        git_origin: r.get::<_, Option<i64>>(14)?.map(origin_from).transpose()?,
-                        branch: r.get(3)?,
-                        cwd: r.get::<_, Option<String>>(4)?.map(PathBuf::from),
-                        timestamp: from_ts(r.get(5)?),
-                        kind: kind_from(r.get(6)?)?,
-                        source: crate::SourceRef::new(
-                            PathBuf::from(r.get::<_, String>(7)?),
-                            r.get(8)?,
-                            r.get(9)?,
-                            r.get(10)?..r.get(11)?,
-                        )
-                        .map_err(|_| rusqlite::Error::InvalidQuery)?,
-                        snippet: r.get(12)?,
-                    },
-                ))
-            })?
+            .query_map(rusqlite::params_from_iter(params), result_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
+}
+
+/// A search row and its chunk ID, from the column order [`search_sql`] and
+/// [`SqliteStore::rows_by_id`] share.
+fn result_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, SearchResult)> {
+    Ok((
+        r.get::<_, i64>(15)?,
+        SearchResult {
+            session_id: SessionId::new(agent_from(r.get(0)?)?, r.get::<_, String>(1)?),
+            agent: agent_from(r.get(0)?)?,
+            repository: r.get(2)?,
+            repository_url: r.get(13)?,
+            git_origin: r.get::<_, Option<i64>>(14)?.map(origin_from).transpose()?,
+            branch: r.get(3)?,
+            cwd: r.get::<_, Option<String>>(4)?.map(PathBuf::from),
+            timestamp: from_ts(r.get(5)?),
+            kind: kind_from(r.get(6)?)?,
+            source: crate::SourceRef::new(
+                PathBuf::from(r.get::<_, String>(7)?),
+                r.get(8)?,
+                r.get(9)?,
+                r.get(10)?..r.get(11)?,
+            )
+            .map_err(|_| rusqlite::Error::InvalidQuery)?,
+            snippet: r.get(12)?,
+        },
+    ))
 }
 
 /// The ranked search. `tail` follows the shared `WHERE` clause.
@@ -645,40 +772,70 @@ impl SqliteStore {
 /// text. Ranking reads a few narrow columns from every match before the
 /// `LIMIT`, so without the hint each match drags its text through the page
 /// cache -- seconds for a common word on a real index.
-/// How much better a match from this moment ranks than the same text from
-/// long ago, and how quickly that advantage fades.
+/// How much of its relevance a match keeps as it ages, and how quickly it
+/// loses the rest.
 ///
 /// Relevance alone has no sense of time. A phrase a reader has used across
 /// months matches in every one of those conversations, and BM25 then surfaces
 /// whichever chunk happens to score best — usually a short old one — while the
 /// conversation they just had, which is almost always the one they mean, sits
-/// below it. The score is scaled by `1 + WEIGHT * FADE / (FADE + age in days)`:
-/// at most `WEIGHT` better than the same text from long ago, half of that
-/// advantage left at `FADE` days old, and a few percent after a month. It
-/// decides between matches of comparable strength and never overturns a
-/// clearly better one.
-const RECENCY_WEIGHT: f64 = 0.25;
+/// below it. The score is scaled by
+/// `FLOOR + (1 - FLOOR) * FADE / (FADE + age in days)`: all of it today, half
+/// of what can be lost gone at `FADE` days, and `FLOOR` of it in the end.
+///
+/// So a better match beats a newer one only by as much as it is better: a day
+/// older needs about a tenth more relevance, three days a third more, a week
+/// three fifths more. A match from three months ago needs more than three
+/// times the relevance of today's, which a passing mention never has against
+/// a decent match, while a distinctive phrase said once and never since still
+/// finds its conversation because nothing newer matches it at all.
+const RECENCY_FLOOR: f64 = 0.25;
 const RECENCY_FADE_DAYS: f64 = 7.0;
+const NANOS_PER_DAY: f64 = 86_400_000_000_000.0;
 
-/// The score rows are ranked by, lowest first: BM25 scaled by [`RECENCY_WEIGHT`].
-/// BM25 is negative and a better match is more negative, so a scale above one
-/// moves a row up. Binds one parameter, the current time in nanoseconds.
+/// The score rows are ranked by, lowest first: BM25 scaled by its age (see
+/// [`RECENCY_FLOOR`]). BM25 is negative and a better match is more negative,
+/// so a smaller scale moves a row down. Binds one parameter, the current time
+/// in nanoseconds.
 ///
 /// A chunk with no timestamp is ranked as if it were as old as the epoch, so
 /// rows that all lack one keep exactly their BM25 order: every score is scaled
 /// by the same number.
 fn ranked_score() -> String {
+    let kept = 1.0 - RECENCY_FLOOR;
     format!(
-        "bm25(chunks_fts)*(1.0+{RECENCY_WEIGHT:?}*{RECENCY_FADE_DAYS:?}/({RECENCY_FADE_DAYS:?}+max(0.0,(?-coalesce(c.timestamp,0))/86400000000000.0)))"
+        "bm25(chunks_fts)*({RECENCY_FLOOR:?}+{kept:?}*{RECENCY_FADE_DAYS:?}/({RECENCY_FADE_DAYS:?}+max(0.0,(?-coalesce(c.timestamp,0))/{NANOS_PER_DAY:?})))"
     )
 }
 
-/// The ordinary search's ordering: recency-weighted relevance, a tie-break
-/// that keeps equal rows in a stable order, and the caller's limit. Binds the
-/// score's parameter and then the limit.
-fn ranked_tail() -> String {
+/// Each conversation's latest chunk of a role, read from the covering index
+/// alone. SQLite fills the bare columns of a `max()` aggregate from the row
+/// holding the maximum, so `rowid` is that chunk.
+const RECENT_SQL: &str = "SELECT c.rowid, max(c.timestamp), c.agent, c.native_id \
+     FROM search_chunks c INDEXED BY chunks_meta \
+     WHERE (? IS NULL OR c.kind=?) GROUP BY c.agent, c.native_id";
+
+/// How much of a chunk an empty query shows for its conversation: enough to
+/// fill the result row's snippet lines, and no more read from the table.
+const RECENT_SNIPPET_CHARS: usize = 400;
+
+/// The ordinary search's chunk IDs, best first: recency-weighted relevance,
+/// a tie-break that keeps equal rows in a stable order, and the caller's
+/// limit. Binds the match, the role twice, the score's parameter and the
+/// limit, in that order.
+///
+/// Only IDs are ranked, and snippets are made afterwards for the rows kept.
+/// SQLite builds a row's whole result, snippet included, whenever the row
+/// enters the `LIMIT`'s running best set. Chunks are stored roughly oldest
+/// first, so with recency in the score most later matches enter that set,
+/// and each would read its chunk's text for a snippet that is then dropped.
+/// Hinted for the same reason as [`search_sql`].
+fn ranked_ids_sql() -> String {
     format!(
-        "ORDER BY {},c.agent,c.native_id,c.ordinal LIMIT ?",
+        "SELECT c.rowid FROM chunks_fts \
+         JOIN search_chunks c INDEXED BY chunks_meta ON c.rowid=chunks_fts.rowid \
+         WHERE chunks_fts MATCH ? AND (? IS NULL OR c.kind=?) \
+         ORDER BY {},c.agent,c.native_id,c.ordinal LIMIT ?",
         ranked_score()
     )
 }
@@ -694,13 +851,13 @@ fn search_sql(tail: &str) -> String {
     format!("SELECT c.agent,c.native_id,s.repository,s.branch,s.cwd,c.timestamp,c.kind,c.source_path,c.source_file_id,c.source_generation,c.source_start,c.source_end,snippet(chunks_fts,0,'','', ' … ', 24),s.repository_url,s.git_origin,c.rowid FROM chunks_fts JOIN search_chunks c INDEXED BY chunks_meta ON c.rowid=chunks_fts.rowid JOIN sessions s ON s.agent=c.agent AND s.native_id=c.native_id WHERE chunks_fts MATCH ? AND (? IS NULL OR c.kind=?) {tail}")
 }
 
-/// The prioritized sessions' own query; `values` holds its `(?,?,?)` rows.
+/// The prioritized sessions' own query; `values` holds its `(?,?)` rows.
 /// Hinted for the same reason as [`search_sql`].
 fn prioritized_sql(values: &str) -> String {
     let score = ranked_score();
     format!(
-        "WITH p(agent,native_id,grp) AS (VALUES {values}) \
-         SELECT c.rowid, p.grp, {score}, c.agent, c.native_id, c.ordinal \
+        "WITH p(agent,native_id) AS (VALUES {values}) \
+         SELECT c.rowid, {score}, c.agent, c.native_id, c.ordinal \
          FROM chunks_fts CROSS JOIN search_chunks c INDEXED BY chunks_meta ON c.rowid=chunks_fts.rowid CROSS JOIN p ON p.agent=c.agent AND p.native_id=c.native_id \
          WHERE chunks_fts MATCH ? AND (? IS NULL OR c.kind=?)"
     )
@@ -794,7 +951,7 @@ impl Store for SqliteStore {
             return Ok(Vec::new());
         }
         let expression = crate::query::fts_match_expression(query);
-        self.search_expression(&expression, limit, role)
+        self.search_expression(&expression, limit, role, now_nanos())
     }
 }
 
@@ -1109,7 +1266,6 @@ mod tests {
             "()",
             "\"",
             "*",
-            "   ",
             "\"databsae migration\"",
             "databsae*",
         ] {
@@ -1694,8 +1850,27 @@ mod tests {
             .collect()
     }
 
-    /// Sessions of one chunk each, timestamped a given number of days ago, so
-    /// that ranking by age can be tested without waiting for one to pass.
+    /// The moment every dated test measures ages from, so that what they
+    /// assert never depends on when they run.
+    const NOW: std::time::Duration = std::time::Duration::from_secs(1_800_000_000);
+    const DAY: u64 = 24 * 60 * 60;
+
+    fn now() -> i64 {
+        NOW.as_nanos() as i64
+    }
+
+    /// `hours` before [`NOW`], so that "today" can mean an hour ago.
+    fn hours_ago(hours: u64) -> Option<std::time::SystemTime> {
+        Some(UNIX_EPOCH + NOW - std::time::Duration::from_secs(hours * 60 * 60))
+    }
+
+    fn days_ago(days: u64) -> Option<std::time::SystemTime> {
+        Some(UNIX_EPOCH + NOW - std::time::Duration::from_secs(days * DAY))
+    }
+
+    /// Sessions of one chunk each, timestamped a given number of days before
+    /// [`NOW`], so that ranking by age can be tested without waiting for one
+    /// to pass.
     fn dated_fixture(
         name: &str,
         sessions: &[(&str, u64, &str)],
@@ -1706,8 +1881,7 @@ mod tests {
             let file = 10 + n as u64;
             let s = session(Agent::Claude, native, file, 1);
             let mut c = chunk(&s.id, file, 1, 0, text);
-            c.timestamp = std::time::SystemTime::now()
-                .checked_sub(std::time::Duration::from_secs(days * 24 * 60 * 60));
+            c.timestamp = days_ago(*days);
             db.commit_batch(IndexBatch {
                 sessions: vec![s.into()],
                 chunks: vec![c],
@@ -1716,6 +1890,13 @@ mod tests {
             .unwrap();
         }
         (dir, db)
+    }
+
+    /// `query` as of [`NOW`], with `active` prioritized.
+    fn at_now(db: &SqliteStore, query: &str, active: &[&str]) -> SearchOutcome {
+        let priorities = active.iter().map(|n| (sid(n), 0)).collect();
+        db.search_prioritized_at(query, 50, None, &priorities, now())
+            .unwrap()
     }
 
     /// Relevance alone has no sense of time: the same sentence in two
@@ -1733,20 +1914,21 @@ mod tests {
                 ("recent", 1, text),
             ],
         );
-        let outcome = db.search_with_fallback("deploy", 10, None).unwrap();
-        assert_eq!(natives(&outcome.results), ["recent", "middle", "old"]);
+        assert_eq!(
+            natives(&at_now(&db, "deploy", &[]).results),
+            ["recent", "middle", "old"]
+        );
     }
 
-    /// The advantage is bounded, so it decides between matches of comparable
-    /// strength and never overturns a clearly better one. `quiet` mentions
-    /// the word once in a long passage; the old sessions are about nothing
-    /// else, and still come first however recent `quiet` is.
+    /// `quiet` mentions the word once in a long passage; `strong` is about
+    /// nothing else. Two days is a small difference in age and a large one in
+    /// relevance, so relevance decides.
     #[test]
-    fn a_clearly_better_older_match_still_outranks_a_recent_weak_one() {
+    fn a_clearly_better_match_outranks_a_slightly_newer_weak_one() {
         let (_dir, db) = dated_fixture(
             "storage-recency-strength",
             &[
-                ("old", 300, "deploy deploy now"),
+                ("strong", 2, "deploy deploy now"),
                 (
                     "quiet",
                     0,
@@ -1754,8 +1936,37 @@ mod tests {
                 ),
             ],
         );
-        let outcome = db.search_with_fallback("deploy", 10, None).unwrap();
-        assert_eq!(natives(&outcome.results), ["old", "quiet"]);
+        assert_eq!(
+            natives(&at_now(&db, "deploy", &[]).results),
+            ["strong", "quiet"]
+        );
+    }
+
+    /// The reader asked for today's conversation over a passing match from
+    /// months ago. `old` is the better text match — said as often in a
+    /// shorter chunk, it ranks first at equal age — and still loses to a
+    /// decent match from today once it is three months old.
+    #[test]
+    fn a_weak_match_from_months_ago_never_outranks_a_decent_one_from_today() {
+        let old = "deploy the deploy";
+        let today = "we deploy the api after the review, then deploy the worker";
+        let (_dir, same_age) = dated_fixture(
+            "storage-recency-same-age",
+            &[("today", 0, today), ("old", 0, old)],
+        );
+        assert_eq!(
+            natives(&at_now(&same_age, "deploy", &[]).results),
+            ["old", "today"],
+            "the old text is the better match on relevance alone"
+        );
+        let (_dir, db) = dated_fixture(
+            "storage-recency-months",
+            &[("today", 0, today), ("old", 90, old)],
+        );
+        assert_eq!(
+            natives(&at_now(&db, "deploy", &[]).results),
+            ["today", "old"]
+        );
     }
 
     /// A lifted session shows one chunk, and it is chosen by the same rule
@@ -1773,8 +1984,7 @@ mod tests {
             .enumerate()
             .map(|(i, days)| {
                 let mut c = chunk(&s.id, 10, 1, i as u64, "the deploy went out");
-                c.timestamp = std::time::SystemTime::now()
-                    .checked_sub(std::time::Duration::from_secs(days * 24 * 60 * 60));
+                c.timestamp = days_ago(*days);
                 c
             })
             .collect();
@@ -1784,12 +1994,153 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let outcome = db
-            .search_prioritized("deploy", 10, None, &Priorities::from_iter([(s.id, 0)]))
-            .unwrap();
+        let outcome = at_now(&db, "deploy", &["live"]);
         assert_eq!(outcome.prioritized, 1);
         // Ordinal 1 is the recent chunk; ordinal 0 is the one from months ago.
         assert_eq!(outcome.results[0].source.byte_range.start, 10);
+    }
+
+    /// Active conversations come first whatever their match: the reader
+    /// cares about those before anything else. Among them, and among the
+    /// rest, the same recency-weighted relevance decides.
+    #[test]
+    fn with_a_query_active_matches_come_first_then_the_rest_each_by_rank() {
+        let text = "the deploy went out";
+        let (_dir, db) = dated_fixture(
+            "storage-active-query",
+            &[
+                ("idle-new", 0, "deploy deploy now"),
+                ("idle-old", 40, text),
+                ("live-old", 20, text),
+                ("live-new", 1, text),
+                ("unrelated", 0, "nothing to see"),
+            ],
+        );
+        let outcome = at_now(&db, "deploy", &["live-old", "live-new"]);
+        assert_eq!(outcome.prioritized, 2);
+        assert_eq!(
+            natives(&outcome.results),
+            ["live-new", "live-old", "idle-new", "idle-old"],
+            "only matches are listed, active ones first"
+        );
+    }
+
+    /// With nothing typed the list is the conversations themselves: active
+    /// ones first, most recently active first, then all the others by last
+    /// activity, newest first. A conversation is one row however many
+    /// chunks it has, shown by its latest one.
+    #[test]
+    fn an_empty_query_lists_active_conversations_then_the_rest_by_last_activity() {
+        let dir = crate::test_support::TempDir::new("storage-recent").unwrap();
+        let mut db = SqliteStore::open(dir.path().join("private/index.sqlite")).unwrap();
+        let sessions: &[(&str, &[Option<u64>])] = &[
+            ("idle-week", &[Some(24 * 30), Some(24 * 7)]),
+            ("live-hour", &[Some(24 * 9), Some(1)]),
+            ("idle-today", &[Some(3)]),
+            ("live-month", &[Some(24 * 30)]),
+            ("undated", &[None]),
+            ("idle-year", &[Some(24 * 365)]),
+        ];
+        for (n, (native, hours)) in sessions.iter().enumerate() {
+            let file = 10 + n as u64;
+            let s = session(Agent::Claude, native, file, 1);
+            let chunks = hours
+                .iter()
+                .enumerate()
+                .map(|(i, h)| {
+                    let mut c = chunk(&s.id, file, 1, i as u64, &format!("{native} {i}"));
+                    c.timestamp = h.and_then(hours_ago);
+                    c
+                })
+                .collect();
+            db.commit_batch(IndexBatch {
+                sessions: vec![s.into()],
+                chunks,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        for query in ["", "   "] {
+            let outcome = at_now(&db, query, &["live-month", "live-hour", "ghost"]);
+            assert_eq!(outcome.prioritized, 2, "{query:?}");
+            assert!(!outcome.is_approximate());
+            assert_eq!(
+                natives(&outcome.results),
+                [
+                    "live-hour",
+                    "live-month",
+                    "idle-today",
+                    "idle-week",
+                    "idle-year",
+                    "undated"
+                ],
+                "{query:?}"
+            );
+        }
+        let outcome = at_now(&db, "", &[]);
+        assert_eq!(outcome.prioritized, 0);
+        // Without priorities, last activity alone orders the list.
+        assert_eq!(natives(&outcome.results)[..2], ["live-hour", "idle-today"]);
+        // Each row is its conversation's latest chunk.
+        let week = &outcome.results[2];
+        assert_eq!(week.session_id.native_id, "idle-week");
+        assert_eq!(week.snippet, "idle-week 1");
+        assert_eq!(week.timestamp, hours_ago(24 * 7));
+        // The limit bounds the whole list, active conversations included.
+        let first = db
+            .search_prioritized_at(
+                "",
+                1,
+                None,
+                &Priorities::from_iter([(sid("live-month"), 0)]),
+                now(),
+            )
+            .unwrap();
+        assert_eq!(natives(&first.results), ["live-month"]);
+        assert_eq!(first.prioritized, 1);
+    }
+
+    /// The role filter applies to an empty query too: a conversation's row is
+    /// its latest chunk of that role, and its last activity is that chunk's.
+    #[test]
+    fn an_empty_query_honours_the_role_filter() {
+        let dir = crate::test_support::TempDir::new("storage-recent-role").unwrap();
+        let mut db = SqliteStore::open(dir.path().join("private/index.sqlite")).unwrap();
+        let s = session(Agent::Claude, "talk", 10, 1);
+        let mut asked = chunk(&s.id, 10, 1, 0, "the question");
+        asked.timestamp = hours_ago(2);
+        let mut answered = chunk(&s.id, 10, 1, 1, "the answer");
+        answered.kind = crate::EventKind::Assistant;
+        answered.timestamp = hours_ago(1);
+        db.commit_batch(IndexBatch {
+            sessions: vec![s.into()],
+            chunks: vec![asked, answered],
+            ..Default::default()
+        })
+        .unwrap();
+        let snippet = |kind| {
+            let outcome = db
+                .search_prioritized_at("", 10, kind, &Priorities::default(), now())
+                .unwrap();
+            assert_eq!(outcome.results.len(), 1);
+            outcome.results[0].snippet.clone()
+        };
+        assert_eq!(snippet(None), "the answer");
+        assert_eq!(snippet(Some(crate::EventKind::User)), "the question");
+        assert_eq!(snippet(Some(crate::EventKind::Assistant)), "the answer");
+    }
+
+    /// An empty query reads a conversation's chunk text only to show it, and
+    /// no more of it than a row has room for.
+    #[test]
+    fn an_empty_query_cuts_a_long_chunk_to_its_snippet() {
+        let long = "word ".repeat(RECENT_SNIPPET_CHARS);
+        let (_dir, db) = dated_fixture("storage-recent-long", &[("long", 0, &long)]);
+        let outcome = at_now(&db, "", &[]);
+        assert_eq!(
+            outcome.results[0].snippet.chars().count(),
+            RECENT_SNIPPET_CHARS
+        );
     }
 
     /// Conversations whose records carry no timestamp are ranked as the
@@ -1815,12 +2166,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            natives(
-                &dated
-                    .search_with_fallback("deploy", 10, None)
-                    .unwrap()
-                    .results
-            ),
+            natives(&at_now(&dated, "deploy", &[]).results),
             ["zz-new", "aa-old"]
         );
     }
@@ -1867,8 +2213,9 @@ mod tests {
         };
         // The queries the search actually runs, not copies of them.
         for (what, sql) in [
-            ("ranked search", search_sql(&ranked_tail())),
-            ("prioritized search", prioritized_sql("(?,?,?)")),
+            ("ranked search", ranked_ids_sql()),
+            ("prioritized search", prioritized_sql("(?,?)")),
+            ("recent conversations", RECENT_SQL.to_string()),
         ] {
             let plan = plans(&format!("EXPLAIN QUERY PLAN {sql}"));
             assert!(
@@ -1920,7 +2267,8 @@ mod tests {
             let prioritized = db.search_prioritized(query, 3, kind, &none).unwrap();
             assert_eq!(prioritized, plain, "{query:?}");
             assert_eq!(prioritized.prioritized, 0);
-            if !plain.is_approximate() {
+            // An empty query lists conversations, which the plain search does not.
+            if !plain.is_approximate() && !query.is_empty() {
                 assert_eq!(plain.results, db.search_with_role(query, 3, kind).unwrap());
             }
         }
@@ -2003,7 +2351,7 @@ mod tests {
     }
 
     #[test]
-    fn prioritized_sessions_order_by_group_then_relevance_then_id() {
+    fn prioritized_sessions_order_by_relevance_then_id_whatever_their_group() {
         let (_dir, db) = sessions_fixture(
             "storage-priority-ties",
             &[
@@ -2030,11 +2378,12 @@ mod tests {
             natives(&outcome.results),
             ["strong", "twin-a", "twin-b", "weak", "plain"]
         );
-        // A lower group comes first however weak its match.
+        // A group marks a session prioritized and orders nothing: a weak
+        // match in a lower group still comes after a strong one.
         let groups = Priorities::from_iter([(sid("weak"), 0), (sid("strong"), 1)]);
         let outcome = db.search_prioritized("merge", 50, None, &groups).unwrap();
         assert_eq!(outcome.prioritized, 2);
-        assert_eq!(natives(&outcome.results)[..2], ["weak", "strong"]);
+        assert_eq!(natives(&outcome.results)[..2], ["strong", "weak"]);
         // A session given twice keeps its lowest group.
         let twice =
             Priorities::from_iter([(sid("strong"), 3), (sid("weak"), 1), (sid("strong"), 0)]);

@@ -306,8 +306,12 @@ fn draw_search(
         );
     }
 
+    let listing = state.query.trim().is_empty();
     let count = match state.results.len() {
-        0 if state.query.trim().is_empty() => String::new(),
+        0 if listing => String::new(),
+        n if listing && n >= RESULT_LIMIT => format!("latest {n} conversations "),
+        1 if listing => "1 conversation ".into(),
+        n if listing => format!("{n} conversations "),
         n if n >= RESULT_LIMIT => format!("top {n} results "),
         1 => "1 result ".into(),
         n => format!("{n} results "),
@@ -498,17 +502,15 @@ fn draw_results(
         let mut counts = Vec::new();
         if state.prioritized > 0 {
             // Worded like the groups' own markers, so the count explains the
-            // stripe: one count per group, in the order they are listed.
-            let mut groups: Vec<(u32, usize)> = Vec::new();
+            // stripe: one count per group, in group order. The rows are in
+            // rank order, so one group's rows need not be next to each other.
+            let mut groups: std::collections::BTreeMap<u32, usize> = Default::default();
             for result in state.results.iter().take(state.prioritized) {
                 let group = state
                     .priorities
                     .group(&result.session_id)
                     .unwrap_or_default();
-                match groups.last_mut() {
-                    Some((last, n)) if *last == group => *n += 1,
-                    _ => groups.push((group, 1)),
-                }
+                *groups.entry(group).or_default() += 1;
             }
             let text: Vec<String> = groups
                 .iter()
@@ -1285,8 +1287,19 @@ mod tests {
         assert!(find(&buf, "“nonexistent”").is_some());
         assert!(find(&buf, "The conversation around the selected result").is_some());
 
+        // With nothing typed the conversations themselves are listed.
         state.query.clear();
         state.refresh(&store);
+        assert_eq!(state.results.len(), 1, "one row per conversation");
+        let buf = render(&mut state, &Standalone, 100, 30);
+        assert!(find(&buf, "Search your conversations").is_none());
+
+        // Only an index with nothing in it explains how to search.
+        let empty = TempDir::new("ui-empty-index").unwrap();
+        let store = crate::tests::fixture_store(empty.path(), &[]);
+        let mut state = BrowserState::default();
+        state.refresh(&store);
+        assert!(state.results.is_empty());
         let buf = render(&mut state, &Standalone, 100, 30);
         assert!(find(&buf, "Search your conversations").is_some());
     }

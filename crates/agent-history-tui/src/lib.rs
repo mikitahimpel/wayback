@@ -6,7 +6,7 @@ use agent_history_core::{
     background::{BackgroundIndex, ScanSnapshot},
     preview::preview_source,
     AgentAdapter, CoreError, EventKind, Priorities, Result, ResultPrioritizer, SearchResult,
-    Session, SourceRef, SqliteStore, Widening,
+    Session, SessionId, SourceRef, SqliteStore, Widening,
 };
 use crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
@@ -14,6 +14,7 @@ use crossterm::event::{
 };
 use ratatui::layout::Position;
 use std::{
+    collections::HashSet,
     io,
     path::PathBuf,
     sync::Arc,
@@ -541,13 +542,33 @@ pub trait Integration {
     /// describes what exists on disk; it never promises that Enter resumes.
     fn availability_label(&self, state: SessionState) -> &str {
         match state {
-            SessionState::Prioritized(_) => "priority",
+            SessionState::Prioritized(_) => "active",
             SessionState::Stored(Availability::OnDisk) => "on disk",
             SessionState::Stored(Availability::Recoverable) => "repo only",
             SessionState::Stored(Availability::RepositoryKnown) => "repo gone",
             SessionState::Stored(Availability::TranscriptOnly) => "transcript",
         }
     }
+}
+
+/// The one group the browser assigns on its own: conversations an agent
+/// process on this machine is serving now.
+pub const ACTIVE: u32 = 0;
+
+/// The conversations among `sessions` that an agent on this machine is
+/// serving now, found without asking any host (see
+/// [`agent_history_core::live::running_sessions`]).
+pub fn local_priorities(sessions: &[Session]) -> Priorities {
+    active_among(sessions, &agent_history_core::live::running_sessions())
+}
+
+/// `sessions` that `running` names, in the [`ACTIVE`] group.
+fn active_among(sessions: &[Session], running: &HashSet<SessionId>) -> Priorities {
+    sessions
+        .iter()
+        .filter(|s| running.contains(&s.id))
+        .map(|s| (s.id.clone(), ACTIVE))
+        .collect()
 }
 
 #[derive(Default)]
@@ -564,6 +585,11 @@ impl Integration for Standalone {
     }
     fn action_lines(&self) -> Vec<String> {
         Vec::new()
+    }
+    /// Active conversations come first here too, with no host to ask: the
+    /// agents' own process records and command lines say which they are.
+    fn background_prioritizer(&mut self) -> Option<BackgroundPrioritizer> {
+        Some(Box::new(|sessions: &[Session]| local_priorities(sessions)))
     }
 }
 
@@ -1131,11 +1157,31 @@ mod tests {
             state.availability.state(&id),
             Some(SessionState::Prioritized(0))
         );
-        // The standalone browser registers no extension, of either kind.
+        // The standalone browser asks no host, and only off its own thread.
         assert!(Standalone.prioritizer().is_none());
-        assert!(Standalone.background_prioritizer().is_none());
+        assert!(Standalone.background_prioritizer().is_some());
+        assert_eq!(
+            Standalone.availability_label(SessionState::Prioritized(ACTIVE)),
+            "active"
+        );
         state.set_priorities(Priorities::default(), &store);
         assert_eq!(state.prioritized, 0);
+    }
+
+    /// Without a host, a conversation is active exactly when an agent on this
+    /// machine serves it; one the index does not know is not listed.
+    #[test]
+    fn the_standalone_browser_marks_what_runs_here_active() {
+        let temp = agent_history_core::test_support::TempDir::new("tui-local-active").unwrap();
+        let store = rememberable(temp.path());
+        let sessions = store.sessions().unwrap();
+        let known = sessions[0].id.clone();
+        let unknown = SessionId::new(known.agent, "00000000-0000-4000-8000-0000000000ff");
+        let running = HashSet::from([known.clone(), unknown.clone()]);
+        let priorities = active_among(&sessions, &running);
+        assert_eq!(priorities.len(), 1);
+        assert_eq!(priorities.group(&known), Some(ACTIVE));
+        assert!(active_among(&sessions, &HashSet::new()).is_empty());
     }
 
     /// An integration that answers on a worker thread: the browser must open
@@ -1193,11 +1239,13 @@ mod tests {
             &mut state,
             &store,
         );
-        while asked.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+        // The worker counts the ask before it sends the answer, so the answer
+        // is waited for itself rather than inferred from the count.
+        while !take_priorities(Some(&ranking), &mut state, &store) {
             assert!(Instant::now() < deadline, "worker never answered again");
             std::thread::yield_now();
         }
-        assert!(take_priorities(Some(&ranking), &mut state, &store));
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(state.prioritized, 1);
     }
 

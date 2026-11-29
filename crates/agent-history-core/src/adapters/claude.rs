@@ -16,12 +16,15 @@ impl ClaudeAdapter {
         Self::new([root.into()])
     }
 }
+/// Claude Code's configuration directory: `CLAUDE_CONFIG_DIR`, else `~/.claude`.
+pub fn config_dir() -> Option<PathBuf> {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".claude")))
+}
 impl Default for ClaudeAdapter {
     fn default() -> Self {
-        let root = std::env::var_os("CLAUDE_CONFIG_DIR")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".claude")));
-        Self::new(root.map(|p| p.join("projects")))
+        Self::new(config_dir().map(|p| p.join("projects")))
     }
 }
 impl AgentAdapter for ClaudeAdapter {

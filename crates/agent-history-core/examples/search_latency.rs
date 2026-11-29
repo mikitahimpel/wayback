@@ -12,6 +12,9 @@
 //! `search_prioritized`, with the sessions that have the most chunks
 //! prioritized: the worst case for the extra query, since its cost follows the
 //! prioritized sessions' matches. `PRIORITIZED` (default 3) sets how many.
+//!
+//! The `recent` sets time an empty query, which lists conversations by last
+//! activity instead of matching, with and without those prioritized sessions.
 use agent_history_core::{default_index_path, Agent, Priorities, SessionId, SqliteStore};
 use std::{path::PathBuf, time::Instant};
 
@@ -22,6 +25,8 @@ const EXACT: [&str; 8] = [
 const MISSPELLED: [&str; 8] = [
     "eror", "fucntion", "tset", "indx", "serach", "reveiw", "confgi", "instal",
 ];
+/// An empty query, repeated to give each set the same number of samples.
+const EMPTY: [&str; 8] = [""; 8];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let db = std::env::args_os()
@@ -82,6 +87,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("misspelled_via_fallback", &MISSPELLED, true, &none),
         ("exact_prioritized", &EXACT, true, &priorities),
         ("misspelled_prioritized", &MISSPELLED, true, &priorities),
+        ("recent", &EMPTY, true, &none),
+        ("recent_prioritized", &EMPTY, true, &priorities),
     ] {
         let (t, approximate, lifted) = time(queries, lenient, priorities)?;
         println!(

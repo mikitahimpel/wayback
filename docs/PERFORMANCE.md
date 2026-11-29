@@ -647,3 +647,58 @@ is well inside the spread.
   rows near the top.
 - One host, one corpus, and the CPU-time comparison assumes the two binaries do the same work
   apart from the ordering, which they do.
+
+## Active conversations first, recency with a floor
+
+Two changes to ordering. An empty query now lists conversations, one row each: those an agent
+is running right now first, then the rest, each newest first. With a query, active matches come
+first and then the rest. Within each group, recency-weighted BM25 orders the rows, and the
+recency weight now has a floor. A score keeps `FLOOR + (1 - FLOOR) * FADE / (FADE + age in days)`
+of its BM25, with `RECENCY_FLOOR` 0.25 and `RECENCY_FADE_DAYS` 7. The earlier
+`1 + 0.25 * FADE / (FADE + age)` is the same curve with a floor of 0.8, so a strong old match
+always outranked today's decent one. Now a match one day old needs about 10% more relevance than
+today's to rank above it, one a week old 60% more, and one three months old more than three
+times as much.
+
+### Cost
+
+Ranking more by age made the ordinary search slower at first: `exact` p50 went from 14.2 ms to
+17.5 ms on the same index, consistently across eight alternating runs. A build with the old
+expression and nothing else changed measured 14.2 ms, so the cause was the expression. SQLite
+builds a row's whole result, including `snippet()` and the chunk text it reads, whenever the row
+enters the `LIMIT`'s running best set. Chunks are stored roughly oldest first. With a stronger
+recency weight, more of the later matches enter that set, and each one read text for a snippet
+that was then thrown away.
+
+The search now ranks chunk IDs from the covering index alone. Snippets are made only for the
+rows kept, the way the prioritized query already worked. The same index as above, 2,673
+sessions and 40,581 chunks, measured with `search_latency` on a private copy, load average under
+6, four alternating runs each (the run-to-run spread was under 0.2 ms at p50):
+
+| Set (160 samples each) | `main` p50 / p95 | This change p50 / p95 |
+| --- | --- | --- |
+| `exact` | 14.2 / 21.4 ms | **8.6 / 18.2 ms** |
+| `exact_prioritized` | 17.7 / 29.7 ms | **11.8 / 26.4 ms** |
+| `misspelled_via_fallback` | 60.4 / 77.6 ms | **55.6 / 70.8 ms** |
+| `recent` (empty query) | nothing listed | 19.5 / 22.7 ms |
+| `recent_prioritized` | nothing listed | 19.8 / 22.7 ms |
+
+The empty query groups every chunk by conversation from `chunks_meta`. The covering plan is
+asserted by `ranking_a_match_reads_the_index_and_not_the_chunk`. It then reads text for the rows
+shown, up to 400 characters each. Its cost grows with the chunk count, not the result count. At
+40,581 chunks it is inside the RFC's 30 ms p50 target.
+
+Which conversations are active comes from one `ps` listing and the small
+`~/.claude/sessions/<pid>.json` records. Both are read on the browser's worker thread when it
+opens and after a scan, never per keystroke. On this machine, with 11 live Claude processes, that
+took 67 ms. Rex's own answer for the same agents took 750 ms.
+
+### Limitations
+
+- `FLOOR` and `FADE` are a choice, not a fit. They encode the owner's stated preference
+  (active first, then recent, then better matches) and were checked on a handful of real queries.
+  No relevance judgements exist.
+- A Codex session started without `codex resume <id>` names its session nowhere this can read,
+  so it is not marked active unless a host reports it.
+- Active detection is per machine. An agent running on another host is not seen.
+- One host, one corpus.

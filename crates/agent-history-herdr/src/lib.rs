@@ -147,8 +147,8 @@ pub fn matching_agents<'a>(
 ///
 /// The two questions are independent — one is a handful of commands to Herdr,
 /// the other a scan of the process table — so the scan runs while the
-/// commands do rather than after them. A host that cannot answer prioritizes
-/// nothing; it does not make the browser fail.
+/// commands do rather than after them. A host that cannot answer still leaves
+/// what the scan found: which conversations are active needs no Herdr.
 ///
 /// [`RUNNING`]: integration::RUNNING
 pub fn live_priorities(
@@ -174,9 +174,7 @@ where
         let hosted = host.workspaces().and_then(|w| Ok((w, host.agents()?)));
         (scan.join().unwrap_or_default(), hosted)
     });
-    let Ok((workspaces, agents)) = hosted else {
-        return agent_history_core::Priorities::default();
-    };
+    let (workspaces, agents) = hosted.unwrap_or_default();
     live_sessions(sessions, &workspaces, &agents, &running)
         .into_iter()
         .map(|id| (id, integration::RUNNING))
@@ -443,10 +441,10 @@ mod tests {
         assert_eq!(hosted_only.group(&reported.id), Some(integration::RUNNING));
     }
 
-    /// A host that cannot be asked prioritizes nothing, and says so by
-    /// leaving the results alone rather than by failing.
+    /// A host that cannot be asked does not fail the browser, and what the
+    /// process scan found is still active: that needs no Herdr.
     #[test]
-    fn an_unreachable_host_prioritizes_nothing() {
+    fn an_unreachable_host_still_prioritizes_what_runs_here() {
         struct Silent;
         impl HostRuntime for Silent {
             fn workspaces(&mut self) -> Result<Vec<WorkspaceRecord>> {
@@ -477,7 +475,12 @@ mod tests {
         let priorities = live_priorities_with(&mut Silent, std::slice::from_ref(&session), || {
             running([&session])
         });
-        assert!(priorities.is_empty());
+        assert_eq!(priorities.len(), 1);
+        assert_eq!(priorities.group(&session.id), Some(integration::RUNNING));
+        let nothing = live_priorities_with(&mut Silent, std::slice::from_ref(&session), || {
+            std::collections::HashSet::new()
+        });
+        assert!(nothing.is_empty());
     }
 
     struct TestHost {

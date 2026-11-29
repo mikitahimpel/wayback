@@ -1239,11 +1239,13 @@ mod tests {
             &mut state,
             &store,
         );
-        while asked.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+        // The worker counts the ask before it sends the answer, so the answer
+        // is waited for itself rather than inferred from the count.
+        while !take_priorities(Some(&ranking), &mut state, &store) {
             assert!(Instant::now() < deadline, "worker never answered again");
             std::thread::yield_now();
         }
-        assert!(take_priorities(Some(&ranking), &mut state, &store));
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(state.prioritized, 1);
     }
 

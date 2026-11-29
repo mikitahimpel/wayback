@@ -42,6 +42,8 @@ fn only_the_shared_constant_names_the_index_location() {
                 && !path.ends_with("agent-history-core/src/storage.rs")
                 // This scanner names the pattern it looks for.
                 && !path.ends_with("agent-history-core/tests/index_path.rs")
+                // Names where the Rex app installs its CLI, not the index.
+                && !path.ends_with("agent-history-rex/src/cli.rs")
         })
         .map(|(path, _)| path.display().to_string())
         .collect::<Vec<_>>();

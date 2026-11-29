@@ -47,7 +47,7 @@ chmod 755 "$package/agent-history-rex"
 PATH="$tmp/bin:$PATH" HOME="$tmp/home" sh "$package/install" "$tmp/rex-prefix" --with-rex > "$tmp/rex-install.out"
 test -x "$tmp/rex-prefix/agent-history-rex"
 test ! -e "$tmp/rex-prefix/agent-history-herdr"
-grep -q 'rex-agent on PATH or REX_AGENT_BIN' "$tmp/rex-install.out"
+grep -q 'uses the rex CLI from the Rex app, PATH, or REX_BIN' "$tmp/rex-install.out"
 PATH="$tmp/bin:$PATH" HOME="$tmp/home" sh "$package/install" "$tmp/rex-prefix" > "$tmp/rex-install.out"
 grep -q 'existing Rex integration found' "$tmp/rex-install.out"
 PATH="$tmp/bin:$PATH" HOME="$tmp/home" sh "$package/install" --with-herdr --with-rex "$tmp/rex-prefix" >/dev/null

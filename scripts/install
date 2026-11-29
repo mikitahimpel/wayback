@@ -72,12 +72,12 @@ else
   fi
   echo "Herdr integration is available with: $0 --with-herdr $prefix"
 fi
-# Rex itself is not needed to install: the browser asks for rex-agent when
-# it runs.
+# Rex itself is not needed to install: the browser looks for its rex CLI
+# when it runs.
 if $with_rex; then
   install_file "$source_dir/agent-history-rex" "$prefix/agent-history-rex" 755
   echo "installed Agent History Rex integration in $prefix"
-  echo "Run agent-history-rex from a Rex terminal; it needs rex-agent on PATH or REX_AGENT_BIN."
+  echo "Run agent-history-rex from a Rex terminal; it uses the rex CLI from the Rex app, PATH, or REX_BIN."
 elif [ -f "$prefix/agent-history-rex" ]; then
   echo "existing Rex integration found; rerun with --with-rex to update it"
 else

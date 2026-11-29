@@ -1,7 +1,7 @@
 //! Rex host boundary: finds Claude Code agents Rex is running, focuses their
-//! panes, and opens a resumed native session as a tab of the Rex session
-//! already working in its directory, or as a new Rex session. Every host
-//! operation goes through the `rex-agent` CLI ([`cli`]).
+//! panes, and opens a resumed native session as a tab of its project's Rex
+//! session ([`project`]), creating that session only when there is none.
+//! Every host operation goes through Rex's own `rex` CLI ([`cli`]).
 use agent_history_core::{Agent, CoreError, Priorities, Result, Session, SessionId};
 use agent_history_restore::{live, plan::NativeResumePlan, Resumed};
 use std::collections::HashSet;
@@ -9,9 +9,12 @@ use std::path::{Path, PathBuf};
 
 pub mod cli;
 pub mod integration;
+pub mod project;
 
-/// A Claude Code agent running in a Rex terminal block, as `rex-agent list`
-/// reports it. Rex only detects Claude Code (through the terminal's Program
+pub use project::Project;
+
+/// A Claude Code agent running in a Rex terminal block, as its Program Status
+/// record reports it. Rex only detects Claude Code (through the terminal's Program
 /// Status Protocol), so Codex agents never appear here.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RexAgent {
@@ -25,7 +28,7 @@ pub struct RexAgent {
     pub state: Option<AgentState>,
 }
 
-/// A Claude Code agent's state as `rex-agent list` reports it.
+/// A Claude Code agent's state as its Program Status record reports it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AgentState {
     /// Running a turn.
@@ -63,37 +66,37 @@ impl AgentState {
     }
 }
 
-/// The Rex session `rex-agent session-for` names as the one whose terminals
-/// work in a directory.
+/// A Rex session a resume can open a tab in.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RexSession {
     pub session_id: String,
     pub label: String,
 }
 
-/// The Rex session and block `rex-agent open` created.
+/// The Rex session and block an open created.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Opened {
     pub rex_session_id: String,
     pub block_id: String,
 }
 
+/// Where [`RexHost::open`] puts the new tab.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OpenIn<'a> {
+    Session(&'a RexSession),
+    /// A new Rex session with this label.
+    NewSession(&'a str),
+}
+
 /// The host operations resuming needs; mockable so tests run without Rex.
 pub trait RexHost {
     fn agents(&mut self) -> Result<Vec<RexAgent>>;
-    fn focus(&mut self, block_id: &str) -> Result<()>;
-    /// The one Rex session working in `cwd`; `None` when there is none, or
-    /// more than one.
-    fn session_for(&mut self, cwd: &Path) -> Result<Option<RexSession>>;
-    /// Opens `argv` in `cwd` and focuses it: as a tab named `label` in
-    /// `session`, or as a new Rex session named `label`.
-    fn open(
-        &mut self,
-        session: Option<&RexSession>,
-        cwd: &Path,
-        label: &str,
-        argv: &[String],
-    ) -> Result<Opened>;
+    fn focus(&mut self, agent: &RexAgent) -> Result<()>;
+    /// The project's Rex session: the one with a terminal working in the
+    /// project, else the one named after it; `None` when there is neither.
+    fn session_for(&mut self, project: &Project) -> Result<Option<RexSession>>;
+    /// Opens `argv` in `cwd` as a tab named `tab` and focuses it.
+    fn open(&mut self, into: OpenIn<'_>, cwd: &Path, tab: &str, argv: &[String]) -> Result<Opened>;
     /// A warning a command that otherwise succeeded printed since the last
     /// call, such as a focus the app did not follow.
     fn take_warning(&mut self) -> Option<String> {
@@ -102,24 +105,33 @@ pub trait RexHost {
 }
 
 /// Focuses the pane already running the session, or resumes it in a new tab
-/// of the one Rex session working in its directory, or else in a new Rex
-/// session. A live agent with another session ID is never a match.
+/// of its project's Rex session, or else in a new Rex session named for the
+/// project. A live agent with another session ID is never a match.
 pub fn resume_in_rex<H: RexHost + ?Sized>(host: &mut H, session: &Session) -> Result<Resumed> {
     let running = live::running_sessions();
-    resume_in_rex_with(host, session, |path| path.is_dir(), &running)
+    resume_in_rex_with(
+        host,
+        session,
+        |path| path.is_dir(),
+        &running,
+        project::checkouts,
+    )
 }
 
 /// `running` names the sessions an agent process on this machine is already
-/// serving, from [`live::running_sessions`].
-pub fn resume_in_rex_with<H, F>(
+/// serving, from [`live::running_sessions`]; `checkouts` lists a repository's
+/// checkouts, as [`project::checkouts`] does.
+pub fn resume_in_rex_with<H, F, W>(
     host: &mut H,
     session: &Session,
     exists: F,
     running: &HashSet<SessionId>,
+    checkouts: W,
 ) -> Result<Resumed>
 where
     H: RexHost + ?Sized,
     F: Fn(&Path) -> bool,
+    W: FnOnce(&Path) -> Vec<PathBuf>,
 {
     let plan = NativeResumePlan::for_session(session)?;
     let cwd = session
@@ -143,7 +155,7 @@ where
             ));
         }
         if let Some(agent) = matching.pop() {
-            host.focus(&agent.block_id)?;
+            host.focus(agent)?;
             return Ok(Resumed::Focused);
         }
         if running.contains(&session.id) {
@@ -152,7 +164,7 @@ where
             // agent runs there; two would be a guess.
             let mut here = agents.iter().filter(|a| a.cwd.as_deref() == Some(cwd));
             if let (Some(agent), None) = (here.next(), here.next()) {
-                host.focus(&agent.block_id)?;
+                host.focus(agent)?;
                 return Ok(Resumed::Focused);
             }
             return Ok(Resumed::AlreadyRunning);
@@ -162,36 +174,17 @@ where
         // second process on one transcript is still worse than not starting.
         return Ok(Resumed::AlreadyRunning);
     }
-    match host.session_for(cwd)? {
-        // A tab in a session is named for what runs in it; the session
-        // already says where.
-        Some(into) => {
-            let tab = match plan.agent {
-                Agent::Claude => "claude",
-                Agent::Codex => "codex",
-            };
-            host.open(Some(&into), cwd, tab, &plan.argv)?
-        }
-        None => host.open(None, cwd, &label(cwd), &plan.argv)?,
+    let project = Project::for_session(session, cwd, checkouts);
+    // A tab is named for what runs in it; its session already says where.
+    let tab = match plan.agent {
+        Agent::Claude => "claude",
+        Agent::Codex => "codex",
+    };
+    match host.session_for(&project)? {
+        Some(into) => host.open(OpenIn::Session(&into), cwd, tab, &plan.argv)?,
+        None => host.open(OpenIn::NewSession(&project.name), cwd, tab, &plan.argv)?,
     };
     Ok(Resumed::Started)
-}
-
-/// The Rex session label for a resume: the directory's name, without
-/// control characters.
-fn label(cwd: &Path) -> String {
-    let name: String = cwd
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default()
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect();
-    if name.is_empty() {
-        "agent".into()
-    } else {
-        name
-    }
 }
 
 /// Priority groups, most urgent first: an agent waiting on the user, one
@@ -291,7 +284,7 @@ mod tests {
         agents: Vec<RexAgent>,
         effects: Vec<String>,
         unreachable: bool,
-        /// What `session_for` answers, for any directory.
+        /// What `session_for` answers, for any project.
         working_here: Option<RexSession>,
     }
 
@@ -303,24 +296,33 @@ mod tests {
             }
             Ok(self.agents.clone())
         }
-        fn focus(&mut self, block_id: &str) -> Result<()> {
-            self.effects.push(format!("focus {block_id}"));
+        fn focus(&mut self, agent: &RexAgent) -> Result<()> {
+            self.effects.push(format!("focus {}", agent.block_id));
             Ok(())
         }
-        fn session_for(&mut self, cwd: &Path) -> Result<Option<RexSession>> {
-            self.effects.push(format!("session-for {}", cwd.display()));
+        fn session_for(&mut self, project: &Project) -> Result<Option<RexSession>> {
+            let roots: Vec<String> = project
+                .roots
+                .iter()
+                .map(|root| root.display().to_string())
+                .collect();
+            self.effects
+                .push(format!("session-for {} {}", project.name, roots.join(" ")));
             Ok(self.working_here.clone())
         }
         fn open(
             &mut self,
-            session: Option<&RexSession>,
+            into: OpenIn<'_>,
             cwd: &Path,
-            label: &str,
+            tab: &str,
             argv: &[String],
         ) -> Result<Opened> {
-            let into = session.map_or("new".into(), |s| s.session_id.clone());
+            let into = match into {
+                OpenIn::Session(session) => session.session_id.clone(),
+                OpenIn::NewSession(name) => format!("new:{name}"),
+            };
             self.effects.push(format!(
-                "open {into} {} {label} {}",
+                "open {into} {} {tab} {}",
                 cwd.display(),
                 argv.join(" ")
             ));
@@ -336,7 +338,7 @@ mod tests {
     }
 
     fn resume(host: &mut Host, s: &Session, running: &HashSet<SessionId>) -> Result<Resumed> {
-        resume_in_rex_with(host, s, |_| true, running)
+        resume_in_rex_with(host, s, |_| true, running, |_| Vec::new())
     }
 
     #[test]
@@ -370,8 +372,30 @@ mod tests {
             host.effects,
             [
                 "list",
-                "session-for /w/project",
-                "open new /w/project project claude --resume 00000000-0000-4000-8000-000000000001"
+                "session-for project /w/project",
+                "open new:project /w/project claude claude --resume \
+                 00000000-0000-4000-8000-000000000001"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_repository_session_resumes_in_the_project_named_for_its_main_checkout() {
+        let mut s = session(Agent::Claude, 1, "/t/web/fix/src");
+        s.repository_root = Some("/w/web".into());
+        s.worktree = Some("/t/web/fix".into());
+        let mut host = Host::default();
+        let checkouts = |root: &Path| vec![root.to_path_buf(), "/t/web/fix".into()];
+        assert_eq!(
+            resume_in_rex_with(&mut host, &s, |_| true, &none(), checkouts).unwrap(),
+            Resumed::Started
+        );
+        assert_eq!(
+            host.effects[1..],
+            [
+                "session-for web /w/web /t/web/fix /t/web/fix/src",
+                "open new:web /t/web/fix/src claude claude --resume \
+                 00000000-0000-4000-8000-000000000001"
             ]
         );
     }
@@ -396,7 +420,9 @@ mod tests {
                 host.effects.last().unwrap(),
                 &format!("open session:web /w/project {argv} 00000000-0000-4000-8000-000000000001")
             );
-            assert!(host.effects.contains(&"session-for /w/project".to_string()));
+            assert!(host
+                .effects
+                .contains(&"session-for project /w/project".to_string()));
         }
     }
 
@@ -423,8 +449,8 @@ mod tests {
         assert_eq!(
             host.effects,
             [
-                "session-for /w/a",
-                "open new /w/a a codex resume 00000000-0000-4000-8000-000000000001"
+                "session-for a /w/a",
+                "open new:a /w/a codex codex resume 00000000-0000-4000-8000-000000000001"
             ]
         );
         // A local process already serves it: nothing is started twice.
@@ -491,18 +517,12 @@ mod tests {
     fn a_missing_directory_or_invalid_id_has_no_host_effect() {
         let s = session(Agent::Claude, 1, "/w/gone");
         let mut host = Host::default();
-        assert!(resume_in_rex_with(&mut host, &s, |_| false, &none()).is_err());
+        let no_checkouts = |_: &Path| Vec::new();
+        assert!(resume_in_rex_with(&mut host, &s, |_| false, &none(), no_checkouts).is_err());
         let mut bad = session(Agent::Claude, 1, "/w/a");
         bad.id.native_id = "bad\n-id".into();
         assert!(resume(&mut host, &bad, &none()).is_err());
         assert!(host.effects.is_empty());
-    }
-
-    #[test]
-    fn labels_are_the_directory_name_without_control_characters() {
-        assert_eq!(label(Path::new("/w/my repo")), "my repo");
-        assert_eq!(label(Path::new("/w/a\u{1b}[31mb")), "a[31mb");
-        assert_eq!(label(Path::new("/")), "agent");
     }
 
     #[test]

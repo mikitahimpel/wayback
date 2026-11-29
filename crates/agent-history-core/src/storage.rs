@@ -632,21 +632,7 @@ impl SqliteStore {
         });
         chosen.truncate(limit.min(MAX_LIMIT));
         let ids: Vec<i64> = chosen.iter().map(|c| c.id).collect();
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut rows = self.search_rows(
-            &format!(
-                "AND c.rowid IN ({}) ORDER BY c.rowid",
-                vec!["?"; ids.len()].join(",")
-            ),
-            expression,
-            kind,
-            ids.iter().map(|&id| id.into()).collect(),
-        )?;
-        let order: HashMap<i64, usize> = ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
-        rows.sort_by_key(|(id, _)| order.get(id).copied().unwrap_or(usize::MAX));
-        Ok(rows.into_iter().map(|(_, r)| r).collect())
+        self.matched_rows(expression, kind, &ids)
     }
 
     /// `None` when `word` is itself indexed; otherwise the indexed words near it.
@@ -698,12 +684,35 @@ impl SqliteStore {
         now: i64,
     ) -> Result<Vec<SearchResult>> {
         let limit = limit.min(MAX_LIMIT);
-        let rows = self.search_rows(
-            &ranked_tail(),
+        let mut st = self.conn.prepare_cached(&ranked_ids_sql())?;
+        let role_value = role_param(role);
+        let ids = st
+            .query_map(
+                params![expression, role_value, role_value, now, limit as i64],
+                |r| r.get::<_, i64>(0),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        self.matched_rows(expression, role, &ids)
+    }
+
+    /// The matching chunks `ids` names, with snippets, in the order of `ids`.
+    fn matched_rows(
+        &self,
+        expression: &str,
+        role: Option<crate::EventKind>,
+        ids: &[i64],
+    ) -> Result<Vec<SearchResult>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut rows = self.search_rows(
+            &format!("AND c.rowid IN ({})", vec!["?"; ids.len()].join(",")),
             expression,
             role,
-            vec![now.into(), (limit as i64).into()],
+            ids.iter().map(|&id| id.into()).collect(),
         )?;
+        let order: HashMap<i64, usize> = ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+        rows.sort_by_key(|(id, _)| order.get(id).copied().unwrap_or(usize::MAX));
         Ok(rows.into_iter().map(|(_, r)| r).collect())
     }
 
@@ -810,12 +819,23 @@ const RECENT_SQL: &str = "SELECT c.rowid, max(c.timestamp), c.agent, c.native_id
 /// fill the result row's snippet lines, and no more read from the table.
 const RECENT_SNIPPET_CHARS: usize = 400;
 
-/// The ordinary search's ordering: recency-weighted relevance, a tie-break
-/// that keeps equal rows in a stable order, and the caller's limit. Binds the
-/// score's parameter and then the limit.
-fn ranked_tail() -> String {
+/// The ordinary search's chunk IDs, best first: recency-weighted relevance,
+/// a tie-break that keeps equal rows in a stable order, and the caller's
+/// limit. Binds the match, the role twice, the score's parameter and the
+/// limit, in that order.
+///
+/// Only IDs are ranked, and snippets are made afterwards for the rows kept.
+/// SQLite builds a row's whole result, snippet included, whenever the row
+/// enters the `LIMIT`'s running best set. Chunks are stored roughly oldest
+/// first, so with recency in the score most later matches enter that set,
+/// and each would read its chunk's text for a snippet that is then dropped.
+/// Hinted for the same reason as [`search_sql`].
+fn ranked_ids_sql() -> String {
     format!(
-        "ORDER BY {},c.agent,c.native_id,c.ordinal LIMIT ?",
+        "SELECT c.rowid FROM chunks_fts \
+         JOIN search_chunks c INDEXED BY chunks_meta ON c.rowid=chunks_fts.rowid \
+         WHERE chunks_fts MATCH ? AND (? IS NULL OR c.kind=?) \
+         ORDER BY {},c.agent,c.native_id,c.ordinal LIMIT ?",
         ranked_score()
     )
 }
@@ -2193,7 +2213,7 @@ mod tests {
         };
         // The queries the search actually runs, not copies of them.
         for (what, sql) in [
-            ("ranked search", search_sql(&ranked_tail())),
+            ("ranked search", ranked_ids_sql()),
             ("prioritized search", prioritized_sql("(?,?)")),
             ("recent conversations", RECENT_SQL.to_string()),
         ] {

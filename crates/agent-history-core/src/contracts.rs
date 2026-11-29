@@ -89,13 +89,16 @@ pub trait SessionResumer {
 pub trait ResultPrioritizer {
     fn prioritize(&mut self, sessions: &[Session]) -> Priorities;
 }
-/// Caller-assigned groups that lift sessions above relevance order. Core never
-/// interprets a group: lower numbers come first, and that is all.
+/// Sessions lifted above the ordinary order, usually because their agent is
+/// running now, each with a caller-assigned group. Core never interprets a
+/// group: it is the caller's label for why a session is lifted (a state to
+/// show beside it), and it orders nothing.
 ///
 /// For each prioritized session with a matching chunk, its best match is placed
-/// ahead of the ordinary results, ordered by group and then by relevance. The
-/// ordinary results are what the same search returns without priorities. An
-/// empty set leaves search exactly as it is without one.
+/// ahead of the ordinary results, ordered among themselves by the same
+/// recency-weighted relevance. With an empty query they are listed first by
+/// last activity. The ordinary results are what the same search returns
+/// without priorities. An empty set leaves search exactly as it is without one.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Priorities {
     groups: HashMap<SessionId, u32>,

@@ -157,7 +157,7 @@ Without the plugin, running `agent-history-herdr` in any Herdr pane opens the sa
 
 `agent-history-rex` is the same browser for the Rex terminal app: Enter resumes the selected Claude Code or Codex session in Rex, and the recovery choices for a missing directory are the ones described for Herdr above. Install it with `./install --with-rex` from an archive that contains it, such as one [built from source](#build-from-source); releases up to 0.1.0-rc.3, and the install command above, do not include it yet. Installing does not need Rex.
 
-It runs only inside a Rex terminal, where Rex sets `REX_SESSION`; anywhere else it exits and points to `agent-history browse`. Every Rex operation goes through Rex's own `rex` command: the one `REX_BIN` names, else `rex` on `PATH`, else the one inside the Rex app. A Rex config can open it in a floating layer with an action and a key; this one binds it to **Shift-Cmd-H**:
+It runs only inside a Rex terminal, where Rex sets `REX_BLOCK` (older Rex builds set `REX_SESSION`); anywhere else it exits and points to `agent-history browse`. Every Rex operation goes through Rex's own `rex` command: the one `REX_BIN` names, else `rex` on `PATH`, else the one inside the Rex app. A Rex config can open it in a floating layer with an action and a key; this one binds it to **Shift-Cmd-H**:
 
 ```lua
 rex.action{
